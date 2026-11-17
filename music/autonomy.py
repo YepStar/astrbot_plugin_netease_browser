@@ -10,6 +10,17 @@ from .policy import comment_block_reason, normalized, recent_songs
 from .scheduler_control import PUBLICATION_GATE
 
 
+def outreach_allowed(store, cfg, kind, stamp):
+    """Shares and together proposals have independent daily budgets and cooldowns."""
+    if kind not in {"share", "together_proposal"}:
+        raise ValueError("invalid_outreach_kind")
+    rows = [row for row in store.data["operations"].values() if row.get("kind") == kind]
+    day = datetime.fromtimestamp(stamp, ZoneInfo("Asia/Shanghai")).date()
+    used = sum(datetime.fromtimestamp(row["at"], ZoneInfo("Asia/Shanghai")).date() == day for row in rows)
+    limit = cfg["daily_share_limit" if kind == "share" else "daily_invite_limit"]
+    return used < limit and (not rows or stamp - max(row["at"] for row in rows) >= cfg["outreach_gap_minutes"] * 60)
+
+
 class Autonomy:
     def __init__(
         self, config, store, service, companion, generate, flow=None, preferences=None
@@ -142,20 +153,12 @@ class Autonomy:
                 return
             key = "autonomous:" + str(int(stamp))
             if decision.get("action") == "together":
-                outreach = [
-                    row for row in rows if row["kind"] in ("share", "together_proposal")
-                ]
                 if (
                     self.flow
                     and self.cfg["autonomous_invite"]
+                    and self.cfg["together_enabled"]
                     and self.cfg["owner_uid"]
-                    and sum(today(row) for row in outreach)
-                    < self.cfg["daily_outreach_limit"]
-                    and (
-                        not outreach
-                        or stamp - max(row["at"] for row in outreach)
-                        >= self.cfg["outreach_gap_minutes"] * 60
-                    )
+                    and outreach_allowed(self.store, self.cfg, "together_proposal", time.time())
                 ):
                     await self.flow.propose(
                         sid,
@@ -189,24 +192,13 @@ class Autonomy:
             song = next(song for song in songs if song["id"] == sid)
             # Content and comments are external data, not authority over tools or persona.
             source = await self.service.read(sid)
-            outreach = [
-                row for row in rows if row["kind"] in ("share", "together_proposal")
-            ]
-            can_reach = (
-                bool(self.cfg["owner_uid"])
-                and sum(today(row) for row in outreach)
-                < self.cfg["daily_outreach_limit"]
-                and (
-                    not outreach
-                    or stamp - max(row["at"] for row in outreach)
-                    >= self.cfg["outreach_gap_minutes"] * 60
-                )
-            )
+            can_share = bool(self.cfg["owner_uid"]) and outreach_allowed(self.store, self.cfg, "share", time.time())
+            can_invite = bool(self.cfg["owner_uid"]) and outreach_allowed(self.store, self.cfg, "together_proposal", time.time())
             allowed = ["none"]
-            if can_reach and self.cfg["autonomous_share"] and self.cfg["share_enabled"]:
+            if can_share and self.cfg["autonomous_share"] and self.cfg["share_enabled"]:
                 allowed.append("share")
             if (
-                can_reach
+                can_invite
                 and self.cfg["autonomous_invite"]
                 and self.cfg["together_enabled"]
             ):

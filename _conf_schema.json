@@ -101,12 +101,12 @@
   },
   "daily_outreach_limit": {
     "type": "int",
-    "description": "每天最多主动分享/邀请次数",
+    "description": "旧版共用额度（仅兼容读取，不再生效）",
     "default": 2
   },
   "outreach_gap_minutes": {
     "type": "int",
-    "description": "主动分享/邀请间隔（分钟）",
+    "description": "同类主动行为的最短间隔（分钟，分享和邀请分别计时）",
     "default": 240
   },
   "invite_ttl_minutes": {
@@ -163,5 +163,15 @@
     "type": "string",
     "description": "记忆插件 ID（需支持 recall_behavior_context；可在音乐面板选择）",
     "default": "astrbot_plugin_livingmemory"
+  },
+  "daily_share_limit": {
+    "type": "int",
+    "description": "每天最多自主分享歌曲次数",
+    "default": 1
+  },
+  "daily_invite_limit": {
+    "type": "int",
+    "description": "每天最多主动提议一起听次数",
+    "default": 1
   }
 }
