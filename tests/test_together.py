@@ -12,13 +12,13 @@ from music.together import TogetherFlow
 async def test_proposal_only_qq_then_accept_invites(setup):
     cfg,store,api,svc=setup
     flow=TogetherFlow(cfg,store,svc)
-    proposal=await flow.propose('101','今天想和你安静待一会儿','proposal')
+    proposal=await flow.propose('101','今天要不要一起安静听会儿？','proposal')
     assert proposal['status']=='awaiting_confirmation'
     api.call.assert_not_awaited()
     svc.invite=AsyncMock(return_value={'status':'sent','room_id':'123'})
     response=await flow.reply(proposal['offer_id'],True,'reply',source_event='later_message')
     assert response['status']=='sent'
-    svc.invite.assert_awaited_once_with('101','今天想和你安静待一会儿','consented_invite:'+proposal['offer_id'],consent_id=proposal['offer_id'])
+    svc.invite.assert_awaited_once_with('101','今天要不要一起安静听会儿？','consented_invite:'+proposal['offer_id'],consent_id=proposal['offer_id'])
     await flow.reply(proposal['offer_id'],True,'reply2',source_event='later_message')
     assert svc.invite.await_count==1
 
@@ -148,3 +148,28 @@ async def test_same_turn_cannot_self_confirm(setup):
     assert out['status']=='needs_new_user_reply'
     api.call.assert_not_awaited()
     assert flow.pending()
+
+
+@pytest.mark.asyncio
+async def test_user_requested_invite_sends_native_invite_without_qq_confirmation(setup):
+    cfg, store, api, svc = setup
+    cfg["qq_notice"] = False
+    flow = TogetherFlow(cfg, store, svc)
+
+    async def call(path, **kwargs):
+        if path == "listentogether/room/create":
+            return {"code": 200, "data": {"roomInfo": {"roomId": "123"}}}
+        return {"code": 200}
+
+    api.call.side_effect = call
+    result = await flow.propose("101", "", "request", source_event="qq-msg", user_requested=True)
+    assert result["status"] == "sent"
+    assert result["channel"] == "netease_native_invite"
+    assert store.data["together_offer"]["status"] == "invited"
+    assert flow.pending() is None
+    assert sum(call.args[0] == "api" for call in api.call.await_args_list) == 1
+    svc.notice.assert_not_awaited()
+    duplicate = await flow.propose("101", "", "request", source_event="qq-msg", user_requested=True)
+    assert duplicate["status"] == "duplicate"
+    assert sum(call.args[0] == "api" for call in api.call.await_args_list) == 1
+    await svc.play_task

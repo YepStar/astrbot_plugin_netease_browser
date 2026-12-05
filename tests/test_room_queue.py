@@ -13,7 +13,7 @@ async def test_real_search_queue_is_bounded_deduplicated_and_starts_with_selecte
     api.search.return_value = [{**SONG, 'id': str(n)} for n in range(101, 115)]
     result = await TogetherFlow(svc.cfg, store, svc).propose('101', '要不要一起听这首？', 'offer')
     assert result['status'] == 'awaiting_confirmation'
-    assert store.data['together_offer']['queue'] == [str(n) for n in range(101, 109)]
+    assert store.data['together_offer']['queue'] == [str(n) for n in range(101, 111)]
     svc.notice.assert_awaited_once_with('要不要一起听《Test》？')
     api.call.assert_not_awaited()  # Consent has not been given; no room or platform invite.
 
@@ -122,3 +122,89 @@ async def test_segment_cap_is_not_full_completion_or_permission_to_advance(setup
     await svc.play_task
     assert store.data['observations'][-1]['status'] == 'partial'
     assert 'queue_advance' not in store.data
+
+
+
+@pytest.mark.asyncio
+async def test_initial_requested_queue_has_thirty_tracks_without_artist_fallback(setup):
+    cfg, store, api, svc = setup
+
+    async def call(path, **kwargs):
+        if path == "listentogether/room/create":
+            return {"data": {"roomInfo": {"roomId": "123"}}}
+        return {"code": 200}
+
+    api.call.side_effect = call
+    candidates = [{**SONG, "id": str(sid)} for sid in range(102, 132)]
+    flow = TogetherFlow(cfg, store, svc)
+    result = await flow.propose("101", "", "request", source_event="qq-msg",
+                                user_requested=True, queue_candidates=candidates, exact_queue=True)
+    assert result["queue_count"] == 30
+    change = next(c.kwargs for c in api.call.await_args_list
+                  if c.args[0] == "listentogether/sync/list/command")
+    assert change["displayList"].split(",") == [str(sid) for sid in range(101, 131)]
+    api.search.assert_not_awaited()
+    await svc.play_task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested_count,expected_count", [(None, 10), (2, 2)])
+async def test_append_preserves_remote_order_and_does_not_write_play_command(
+    setup, requested_count, expected_count,
+):
+    cfg, store, api, svc = setup
+    store.data["room"] = {"id": "123", "seq": 2, "queue": ["101", "808"]}
+    remote_ids = ["101", "202"]
+    command = {"targetSongId": "101", "progress": 750, "playStatus": "PAUSE"}
+
+    async def call(path, **kwargs):
+        if path == "listentogether/status":
+            return {"data": {"inRoom": True, "roomInfo": {"roomId": "123",
+                    "roomUsers": [{"userId": cfg["owner_uid"]}]}}}
+        if path == "listentogether/sync/playlist/get":
+            return {"data": {"playCommand": command, "playlist": {
+                "displayList": {"result": [{"songId": sid} for sid in remote_ids]}}}}
+        assert path == "listentogether/sync/list/command"
+        remote_ids[:] = kwargs["displayList"].split(",")
+        return {"code": 200}
+
+    api.call.side_effect = call
+    candidates = ["202", "404", "303", "404"] + [str(n) for n in range(501, 513)]
+    options = {} if requested_count is None else {"count": requested_count}
+    result = await svc.queue_add(candidates, "append", **options)
+    expected = list(dict.fromkeys(candidates[1:]))[:expected_count]
+    assert result["song_ids"] == expected
+    assert store.data["room"]["queue"] == ["101", "202"] + expected
+    assert command == {"targetSongId": "101", "progress": 750, "playStatus": "PAUSE"}
+    api.audio.assert_not_awaited()
+    svc.player.stop.assert_not_awaited()
+    assert (await svc.queue_add(["303"], "append"))["status"] == "duplicate"
+    assert sum(c.args[0] == "listentogether/sync/list/command" for c in api.call.await_args_list) == 1
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("eventually_visible", [True, False])
+async def test_queue_append_waits_for_readback_without_repeating_write(setup, eventually_visible):
+    cfg, store, api, svc = setup
+    store.data["room"] = {"id": "123", "seq": 1, "queue": ["101"]}
+    reads = 0
+
+    async def call(path, **kwargs):
+        nonlocal reads
+        if path == "listentogether/status":
+            return {"data": {"inRoom": True, "roomInfo": {
+                "roomId": "123", "roomUsers": [{"userId": cfg["owner_uid"]}]}}}
+        if path == "listentogether/sync/playlist/get":
+            reads += 1
+            songs = ["101", "202"] if eventually_visible and reads >= 3 else ["101"]
+            return {"data": {"playlist": {"displayList": {"result": songs}}}}
+        assert path == "listentogether/sync/list/command"
+        return {"code": 200}
+
+    api.call.side_effect = call
+    result = await svc.queue_add(["202"], "append")
+    assert sum(c.args[0] == "listentogether/sync/list/command" for c in api.call.await_args_list) == 1
+    assert reads >= 3
+    assert result["status"] == ("applied" if eventually_visible else "unknown")
+    assert store.data["room"]["queue"] == (["101", "202"] if eventually_visible else ["101"])

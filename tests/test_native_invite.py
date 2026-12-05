@@ -68,7 +68,7 @@ async def test_generic_api_gateway_preserves_native_fields_and_private_cookie(tm
 @pytest.mark.parametrize('natural,expected', [
     ('《Test》那首歌里那种旧时光的安静感特别戳人，要不要一起听一会儿？',
      '《Test》那首歌里那种旧时光的安静感特别戳人，要不要一起听一会儿？'),
-    ('《Test》这样安静，那天听也很喜欢。', '《Test》这样安静，那天听也很喜欢。'),
+    ('把这首《Test》放上，来，靠在我肩上', '要不要一起听《Test》？'),
     ('那种旧时光的安静很戳人，要不要听这首歌？', '那种旧时光的安静很戳人，要不要听《Test》？'),
     ('这首歌和那首曲子都不错，先听这首？', '《Test》和那首曲子都不错，先听这首？'),
     ('要不要一起听那一首曲子？', '要不要一起听《Test》？'),

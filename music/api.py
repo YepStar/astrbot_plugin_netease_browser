@@ -60,6 +60,24 @@ class NcmApi:
         )
         return [self.song(x) for x in result.get("result", {}).get("songs", [])]
 
+    async def search_playlist_tracks(self, query, limit=10):
+        if not isinstance(query, str) or not query.strip() or len(query) > 160:
+            raise ValueError("搜索词应为 1—160 字")
+        result = await self.call("cloudsearch", keywords=query.strip(), type=1000, limit=5)
+        playlists = (result.get("result") or {}).get("playlists") or []
+        songs = {}
+        for playlist in playlists:
+            if not playlist.get("id"):
+                continue
+            tracks = await self.call("playlist/track/all", id=playlist["id"], limit=limit)
+            for raw in tracks.get("songs") or []:
+                song = self.song(raw)
+                song["source_playlist"] = str(playlist.get("name") or "")[:160]
+                songs.setdefault(song["id"], song)
+                if len(songs) >= limit:
+                    return list(songs.values())
+        return list(songs.values())
+
     @staticmethod
     def song(raw):
         return {

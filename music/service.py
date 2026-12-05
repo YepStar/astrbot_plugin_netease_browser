@@ -10,6 +10,9 @@ from .api import ApiError
 from .facts import outbound_share
 from .policy import comment_block_reason, normalized, recent_songs
 
+INITIAL_QUEUE_LIMIT = 30
+DEFAULT_QUEUE_COUNT = 10
+
 
 def numeric(value):
     value = str(value)
@@ -63,9 +66,17 @@ class MusicService:
             raise ValueError("网易云收件人不能是机器人自己")
         return uid
 
-    async def search(self, query):
+    async def search(self, query, limit=5, source="song"):
         self.require("browse_enabled")
-        return {"status": "ok", "songs": await self.api.search(query)}
+        if type(limit) is not int or not 1 <= limit <= INITIAL_QUEUE_LIMIT:
+            raise ValueError("搜索数量应为 1—30 首")
+        if source == "playlist":
+            songs = await self.api.search_playlist_tracks(query, limit=limit)
+        elif source == "song":
+            songs = await self.api.search(query) if limit == 5 else await self.api.search(query, limit=limit)
+        else:
+            raise ValueError("搜索来源只能是 song 或 playlist")
+        return {"status": "ok", "songs": songs}
 
     async def read(self, song_id):
         self.require("browse_enabled")
@@ -141,7 +152,7 @@ class MusicService:
                 or offer.get("recipient") != self.cfg["owner_uid"]
                 or offer.get("owner_umo") != self.cfg["owner_umo"]
             ):
-                raise ValueError("请先在 QQ 征求并取得本次一起听确认")
+                raise ValueError("本次一起听缺少绑定 QQ 用户的授权")
             uid = await self.recipient()
             sid = numeric(song_id)
             if self.store.receipt(key):
@@ -152,7 +163,7 @@ class MusicService:
             if (status.get("data") or {}).get("inRoom"):
                 return {"status": "room_busy", "reason": "网易云账号已在另一个房间"}
             song = await self.api.detail(sid)
-            queue = list(dict.fromkeys([sid] + [numeric(x) for x in offer.get("queue", [])]))[:8]
+            queue = list(dict.fromkeys([sid] + [numeric(x) for x in offer.get("queue", [])]))[:INITIAL_QUEUE_LIMIT]
             # Preflight audio before creating a room; no hollow host invitations.
             url = await self.api.audio(sid)
             if self.play_task and not self.play_task.done():
@@ -226,6 +237,7 @@ class MusicService:
                 "status": "sent",
                 "room_id": str(rid),
                 "channel": "netease_native_invite",
+                "queue_count": len(queue),
                 "qq_notice": expression["delivery"],
                 "expression": expression,
             }
@@ -524,10 +536,10 @@ class MusicService:
             await self._tick_room()
         await self.advance_room_queue()
 
-    async def prepare_room_queue(self, song, candidates=None):
+    async def prepare_room_queue(self, song, candidates=None, *, exact=False):
         """Use real search results, without reading or changing daily recommendations."""
         songs = list(candidates or [])
-        if self.cfg["browse_enabled"] and len(songs) < 5:
+        if not exact and self.cfg["browse_enabled"] and len(songs) < 5:
             try:
                 songs += await self.api.search(song.get("artists") or song["name"], limit=10)
             except ApiError:
@@ -540,7 +552,7 @@ class MusicService:
                 continue
             if sid not in ids:
                 ids.append(sid)
-            if len(ids) >= 8:
+            if len(ids) >= (INITIAL_QUEUE_LIMIT if exact else DEFAULT_QUEUE_COUNT):
                 break
         return ids
 
@@ -656,6 +668,15 @@ class MusicService:
             "listentogether/sync/playlist/get", roomId=room["id"]
         )
         data = playlist.get("data") or {}
+        if room.get("owned"):
+            try:
+                remote_queue = self._remote_queue(data)
+            except ApiError:
+                pass  # An incomplete snapshot does not replace the saved queue.
+            else:
+                if room.get("queue") != remote_queue:
+                    room["queue"] = remote_queue
+                    self.store.save()
         command = data.get("playCommand") or {}
         sid = str(command.get("targetSongId") or "")
         old = self.room_snapshot
@@ -742,6 +763,87 @@ class MusicService:
                 "listening_confirmed": bool(status == "PLAY" and self.current
                                              and self.current.get("played_seconds", 0) > 0),
             })
+
+    @staticmethod
+    def _remote_queue(data):
+        display = (data.get("playlist") or {}).get("displayList") or {}
+        rows = display.get("result")
+        if not isinstance(rows, list) or not rows:
+            raise ApiError("queue_unavailable")
+        try:
+            return [numeric(row.get("songId", row.get("id")) if isinstance(row, dict) else row)
+                    for row in rows]
+        except ValueError:
+            raise ApiError("queue_unavailable") from None
+
+    async def queue_add(self, song_ids, key, count=DEFAULT_QUEUE_COUNT):
+        async with self.room_sync_lock, self.lock:
+            self.require("together_enabled")
+            self.require("room_control_enabled")
+            if type(count) is not int or not 1 <= count <= INITIAL_QUEUE_LIMIT:
+                raise ValueError("追加数量应为 1—30 首")
+            if self.store.receipt(key):
+                return self.store.receipt(key)
+            room = self.store.data.get("room")
+            if not room:
+                return {"status": "not_in_room"}
+            state = await self.api.call("listentogether/status")
+            data = state.get("data") or {}
+            actual = data.get("roomInfo") or {}
+            members = {str(user.get("userId")) for user in actual.get("roomUsers", [])}
+            if (not data.get("inRoom") or str(actual.get("roomId")) != room["id"]
+                    or self.cfg["owner_uid"] not in members):
+                return {"status": "owner_not_in_room"}
+            remote = await self.api.call("listentogether/sync/playlist/get", roomId=room["id"])
+            queue = self._remote_queue(remote.get("data") or {})
+            seen = set(queue)
+            added = [sid for sid in dict.fromkeys(map(numeric, song_ids)) if sid not in seen][:count]
+            if not added:
+                return {"status": "already_queued", "added_count": 0}
+            own = self.own_uid or (await self.account())["uid"]
+            desired = queue + added
+            room["seq"] = int(room.get("seq", 1)) + 1
+            self.store.reserve(key, "queue_add", room_id=room["id"], song_ids=added)
+            try:
+                result = await self.api.call(
+                    "listentogether/sync/list/command", roomId=room["id"],
+                    commandType="REPLACE", userId=own, version=room["seq"],
+                    displayList=",".join(desired), randomList=",".join(desired),
+                )
+                if (result.get("data") or {}).get("success") is False:
+                    raise ApiError("queue_update_rejected")
+                confirmed = await self._confirm_queue_add(room["id"], added)
+            except BaseException:
+                self.store.finish(key, "unknown")
+                raise
+            if confirmed is None:
+                self.store.finish(key, "unknown")
+                return {
+                    "status": "unknown",
+                    "note": "已提交追加请求，但暂未读到全部新增歌曲。请核对网易云待播列表；不要说添加失败或重复提交。",
+                }
+            room["queue"] = confirmed
+            self.store.finish(key, "applied")
+            return {"status": "applied", "added_count": len(added), "song_ids": added,
+                    "queue_count": len(confirmed)}
+
+    async def _confirm_queue_add(self, room_id, song_ids):
+        wanted = set(song_ids)
+        # The playlist read can lag behind the acknowledged write. Only repeat reads.
+        for delay in (0, 0.3, 0.7, 1.2):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                check = await asyncio.wait_for(
+                    self.api.call("listentogether/sync/playlist/get", roomId=room_id),
+                    timeout=2,
+                )
+                queue = self._remote_queue(check.get("data") or {})
+            except (ApiError, TimeoutError):
+                continue
+            if wanted.issubset(queue):
+                return queue
+        return None
 
     async def control(self, action, reason, key, song_id="", actor="user", expected_song_id=None):
         async with self.room_sync_lock, self.lock:

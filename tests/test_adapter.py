@@ -65,8 +65,8 @@ def test_ready_binding_and_switches(plugin):
 
 def test_schemas_have_real_arguments():
     from astrbot.core.provider.register import llm_tools
-    for name,expected in {'ncm_search':{'query'},'ncm_share':{'song_id','message'},
-                          'ncm_invite':{'song_id','message'},'ncm_listen':{'song_id'},
+    for name,expected in {'ncm_search':{'query','limit','source'},'ncm_share':{'song_id','message'},
+                          'ncm_invite':{'song_id','message','queue_song_ids'},'ncm_queue_add':{'song_ids','count'},'ncm_listen':{'song_id'},
                           'ncm_comment':{'song_id','content','reply_id'}}.items():
         tool=next(t for t in llm_tools.func_list if t.name==name)
         assert set(tool.parameters['properties'])==expected
@@ -241,3 +241,129 @@ async def test_third_party_identity_facade_clears_expired_identity(plugin):
     plugin.service.account=AsyncMock(side_effect=module.ApiError('login_expired'))
     assert (await plugin.third_party_account_status())['login_ready'] is False
     assert plugin.account_view=={}
+
+
+@pytest.mark.asyncio
+async def test_invite_recovers_with_a_refined_current_search(plugin):
+    e = event()
+    plugin.service.search = AsyncMock(side_effect=[
+        {'songs': [{'id': '101'}]},
+        {'songs': [{'id': '202'}]},
+    ])
+    plugin.flow.propose = AsyncMock(return_value={'status': 'awaiting_confirmation'})
+
+    await plugin.ncm_search(e, '近期好听的温柔歌曲')
+    rejected = json.loads(await plugin.ncm_invite(e, '202', '一起听吗？'))
+    assert rejected['status'] == 'search_required'
+    assert rejected['next_tools'] == ['ncm_search', 'ncm_invite']
+    assert rejected['qq_notice_sent'] is False
+    plugin.flow.propose.assert_not_awaited()
+
+    await plugin.ncm_search(e, '理想 赵雷')
+    result = json.loads(await plugin.ncm_invite(e, '202', '一起听吗？'))
+    assert result['status'] == 'awaiting_confirmation'
+    plugin.flow.propose.assert_awaited_once()
+    assert plugin.flow.propose.await_args.kwargs['song_id'] == '202'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action,direct", [("invite", True), ("together", False)])
+async def test_invite_uses_current_request_direction(plugin, action, direct):
+    e = event()
+    plugin.music_request_actions.return_value = frozenset({action})
+    plugin.service.search = AsyncMock(return_value={"songs": [{"id": "101"}]})
+    plugin.flow.propose = AsyncMock(return_value={"status": "sent" if direct else "awaiting_confirmation"})
+
+    await plugin.ncm_search(e, "理想")
+    await plugin.ncm_invite(e, "101", "一起听吗？")
+
+    assert plugin.flow.propose.await_args.kwargs.get("user_requested", False) is direct
+
+
+@pytest.mark.asyncio
+async def test_append_uses_ordered_results_from_current_searches(plugin, monkeypatch):
+    e = event()
+    plugin.music_request_actions.return_value = frozenset({"queue_add"})
+    plugin.service.search = AsyncMock(side_effect=[
+        {"songs": [{"id": "101", "name": "理想", "artists": "赵雷"}]},
+        {"songs": [{"id": "202", "name": "小半", "artists": "陈粒"}]},
+    ])
+    plugin.service.queue_add = AsyncMock(return_value={"status": "applied", "song_ids": ["202", "101"]})
+    e.message_str = "再加赵雷和陈粒的歌"
+    url = "https://example.org/artists"
+    web_search = AsyncMock(return_value=url)
+    monkeypatch.setattr(module, "search_music_web", web_search)
+    plugin.generate = AsyncMock(side_effect=[
+        {"criteria": "赵雷和陈粒", "public_query": "赵雷 陈粒 代表曲"},
+        {"tracks": [
+            {"title": "理想", "artist": "赵雷", "url": url, "reason": "发行资料"},
+            {"title": "小半", "artist": "陈粒", "url": url, "reason": "发行资料"},
+        ]},
+        {"song_ids": ["202", "101", "999"]},
+    ])
+    assert json.loads(await plugin.ncm_search(e, "赵雷"))["status"] == "plan_required"
+    assert json.loads(await plugin.ncm_plan_queue(e))["status"] == "ok"
+
+    web_search.assert_awaited_once_with(plugin.context, "赵雷 陈粒 代表曲")
+    await plugin.ncm_search(e, "理想 赵雷", limit=30)
+    result = json.loads(await plugin.ncm_search(e, "小半 陈粒"))
+    assert result["next_tools"] == ["ncm_queue_add"]
+    assert json.loads(await plugin.ncm_queue_add(e, "202,999"))["status"] == "unavailable"
+    plugin.service.queue_add.assert_not_awaited()
+    assert json.loads(await plugin.ncm_queue_add(e, "202,101"))["status"] == "applied"
+    assert plugin.service.queue_add.await_args.kwargs["song_ids"] == ["202", "101"]
+
+
+
+@pytest.mark.asyncio
+async def test_queue_plan_requests_research_before_accepting_ambiguous_version(plugin, monkeypatch):
+    monkeypatch.setattr(module, "search_music_web", AsyncMock(return_value=""))
+    e = event()
+    e.message_str = "追加日语版《我也曾想一了百了》"
+    plugin.music_request_actions.return_value = frozenset({"queue_add"})
+    plugin.service.search = AsyncMock()
+    plugin.generate = AsyncMock(side_effect=[
+        {"criteria": "日语正式发行版", "public_query": "我也曾想一了百了 日语原唱 正式发行"},
+    ])
+    result = json.loads(await plugin.ncm_plan_queue(e))
+    assert result["status"] == "research_needed"
+    assert json.loads(await plugin.ncm_search(e, "我也曾想一了百了"))["status"] == "plan_required"
+    plugin.service.search.assert_not_awaited()
+    result = json.loads(await plugin.ncm_plan_queue(e, "Sony Music 确认为中島美嘉原单曲"))
+    assert result["status"] == "research_needed"
+
+
+@pytest.mark.asyncio
+async def test_douyin_queue_needs_real_web_result_and_matching_version(plugin, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    monkeypatch.setattr(module, "search_music_web", AsyncMock(return_value=""))
+    e = event()
+    e.message_str = "加几首最近抖音主流的伤感歌"
+    plugin.music_request_actions.return_value = frozenset({"queue_add"})
+    plugin.service.queue_add = AsyncMock(return_value={"status": "applied", "song_ids": ["101"]})
+    url = "https://example.org/douyin-music"
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    plugin.generate = AsyncMock(side_effect=[
+        {"criteria": "近期抖音伤感歌曲", "public_query": "近30天 抖音 伤感歌曲榜"},
+        {"tracks": [
+            {"title": "一首歌（原版）", "artist": "歌手", "url": url, "date": today, "reason": "榜单"},
+        ]},
+        {"song_ids": ["101"]},
+    ])
+    assert json.loads(await plugin.ncm_plan_queue(e, url))["status"] == "research_needed"
+    e._ncm_queue_candidates = {
+        "101": {"id": "101", "name": "一首歌（原版）", "artists": "歌手"},
+        "202": {"id": "202", "name": "一首歌（翻唱版）", "artists": "歌手"},
+    }
+    assert json.loads(await plugin.ncm_queue_add(e, "202"))["status"] == "plan_required"
+    plugin.service.queue_add.assert_not_awaited()
+    result = SimpleNamespace(content=[SimpleNamespace(type="text", text=f"搜索结果:\n{url}")])
+    await plugin.capture_queue_sources(e, SimpleNamespace(name="grok_web_search"), {}, result)
+    assert json.loads(await plugin.ncm_plan_queue(e))["status"] == "ok"
+    assert json.loads(await plugin.ncm_queue_add(e, "202"))["status"] == "no_verified_songs"
+    plugin.service.queue_add.assert_not_awaited()
+    response = json.loads(await plugin.ncm_queue_add(e, "101,202"))
+    assert response["sources"][0]["url"] == url
+    assert plugin.service.queue_add.await_args.kwargs["song_ids"] == ["101"]

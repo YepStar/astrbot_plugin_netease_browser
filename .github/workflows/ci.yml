@@ -27,9 +27,9 @@ jobs:
           import yaml
           metadata = yaml.safe_load(Path('metadata.yaml').read_text())
           assert metadata['name'] == 'astrbot_plugin_netease_browser'
-          assert metadata['version'] == '1.4.0'
+          assert json.dumps(metadata['version']) in Path('main.py').read_text()
           assert metadata['repo'] == 'https://github.com/YepStar/astrbot_plugin_netease_browser'
           json.loads(Path('_conf_schema.json').read_text())
           PYCODE
       - name: Test framework-independent core
-        run: python -m pytest tests/test_music.py tests/test_together.py tests/test_expression.py -q
+        run: python -m pytest tests/test_music.py tests/test_together.py tests/test_expression.py tests/test_room_queue.py tests/test_queue_research.py -q

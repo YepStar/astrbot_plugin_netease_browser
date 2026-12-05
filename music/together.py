@@ -41,23 +41,25 @@ class TogetherFlow:
     def replyable(self):
         return self.pending() or self.retryable()
 
-    async def propose(self, song_id, message, key, source_event=None, queue_candidates=None):
+    async def propose(self, song_id, message, key, source_event=None, queue_candidates=None, *, user_requested=False, exact_queue=False):
         async with self.lock:
             self.service.require("together_enabled")
             await self.service.recipient()
-            if not self.cfg["qq_notice"]:
+            if self.store.receipt(key):
+                return self.store.receipt(key)
+            if user_requested and not source_event:
+                raise ValueError("需要绑定 QQ 私聊中的本次邀请请求")
+            if not user_requested and not self.cfg["qq_notice"]:
                 raise ValueError("需要开启 QQ 告知，才能先征求一起听确认")
-            if self.pending():
+            if not user_requested and self.pending():
                 return {
                     "status": "awaiting_confirmation",
                     "offer_id": self.pending()["id"],
                 }
             if self.store.data.get("room"):
                 return {"status": "room_busy"}
-            if self.store.receipt(key):
-                return self.store.receipt(key)
             song = await self.service.api.detail(song_id)
-            queue = await self.service.prepare_room_queue(song, queue_candidates)
+            queue = await self.service.prepare_room_queue(song, queue_candidates, exact=exact_queue)
             text = str(message or "").strip()[:200]
             # Only an actual song reference can be expanded. Bare 这/那 also
             # occur in 那种、这样、那天 and must never become a song title.
@@ -67,7 +69,8 @@ class TogetherFlow:
                 text = re.sub(r"[这那](?:一)?首(?:歌|曲子)?", lambda _: title, text, count=1)
             if re.search(r"发.{0,8}邀请|点.{0,12}(?:连|进|加入)|(?:已经|已|这就|马上).{0,8}(?:邀请|建房|连上)", text):
                 text = ""
-            text = text or f"要不要一起听《{song['name']}》？"
+            if not text.endswith(("？", "?")):
+                text = f"要不要一起听{title}？"
             offer = {
                 "id": uuid.uuid4().hex,
                 "song": song,
@@ -82,6 +85,13 @@ class TogetherFlow:
                 "qq_status": "pending",
             }
             self.store.data["together_offer"] = offer
+            if user_requested:
+                offer.update(
+                    status="accepted", accepted_at=offer["created_at"],
+                    reply_source_event=source_event, message="",
+                )
+                self.store.reserve(key, "together_request", song_id=song["id"], offer_id=offer["id"])
+                return await self._send_accepted_offer(offer, key)
             self.store.reserve(
                 key, "together_proposal", song_id=song["id"], offer_id=offer["id"]
             )
@@ -94,6 +104,7 @@ class TogetherFlow:
                 "status": "awaiting_confirmation" if status == "sent" else "unknown",
                 "offer_id": offer["id"],
                 "qq_notice": status,
+                "queue_count": len(queue),
                 "user_message": text if status == "sent" else "",
                 "note": "仅在 QQ 征求确认，尚未创建房间或发送网易云邀请。",
             }
@@ -131,32 +142,36 @@ class TogetherFlow:
                     "status": "declined",
                     "note": "已取消提议，没有发送网易云邀请。",
                 }
-            try:
-                # Acceptance authorizes this exact stored song/recipient once, never arbitrary IDs.
-                if (
-                    self.service.current
-                    and self.service.current["origin"] != "together"
-                ):
-                    await self.service.stop_audio()
-                result = await self.service.invite(
-                    offer["song"]["id"],
-                    offer["message"],
-                    "consented_invite:" + offer_id,
-                    consent_id=offer_id,
-                )
-                offer["status"] = "invited" if result["status"] == "sent" else "failed"
-                self.store.finish(key, result["status"])
-                self.store.save()
-                return result
-            except BaseException as exc:
-                # No write was reserved: only account/status/detail/audio reads have run.
-                # An uncertain actual invite is never retried, even on a later tool call.
-                safe = not self.store.receipt("consented_invite:" + offer_id) and not self.store.data.get("room")
-                offer["status"] = "failed" if safe else "unknown"
-                offer["retry_safe"] = safe
-                offer["failure_code"] = str(getattr(exc, "code", "unknown"))
-                self.store.finish(key, "failed" if safe else "unknown")
-                raise
+            return await self._send_accepted_offer(offer, key)
+
+    async def _send_accepted_offer(self, offer, key):
+        offer_id = offer["id"]
+        try:
+            # Acceptance authorizes this exact stored song/recipient once, never arbitrary IDs.
+            if (
+                self.service.current
+                and self.service.current["origin"] != "together"
+            ):
+                await self.service.stop_audio()
+            result = await self.service.invite(
+                offer["song"]["id"],
+                offer["message"],
+                "consented_invite:" + offer_id,
+                consent_id=offer_id,
+            )
+            offer["status"] = "invited" if result["status"] == "sent" else "failed"
+            self.store.finish(key, result["status"])
+            self.store.save()
+            return result
+        except BaseException as exc:
+            # No write was reserved: only account/status/detail/audio reads have run.
+            # An uncertain actual invite is never retried, even on a later tool call.
+            safe = not self.store.receipt("consented_invite:" + offer_id) and not self.store.data.get("room")
+            offer["status"] = "failed" if safe else "unknown"
+            offer["retry_safe"] = safe
+            offer["failure_code"] = str(getattr(exc, "code", "unknown"))
+            self.store.finish(key, "failed" if safe else "unknown")
+            raise
 
     async def tick(self):
         if not self.cfg["enabled"] or not self.cfg["together_enabled"]:
