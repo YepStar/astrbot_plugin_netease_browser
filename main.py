@@ -40,7 +40,7 @@ from .music.together import TogetherFlow
 from .web import Panel
 
 
-@register("astrbot_plugin_netease_browser", "YepStar", "网易云适配器", "1.5.1")
+@register("astrbot_plugin_netease_browser", "YepStar", "网易云适配器", "1.5.2")
 class NeteaseBrowser(Star):
     TOOLS = {
         "ncm_search": "browse_enabled",
