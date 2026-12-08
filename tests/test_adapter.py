@@ -169,14 +169,27 @@ async def test_room_pause_adapter_passes_action_without_argument_collision(plugi
 
 @pytest.mark.asyncio
 async def test_song_direction_is_restored_in_next_turn_and_scoped(plugin):
+    from astrbot.core.agent.message import TextPart
+    from astrbot.core.provider.entities import ProviderRequest
+
     plugin.store.reserve('outgoing','share',song_id='101',recipient='55')
     plugin.store.finish('outgoing','sent')
-    req=SimpleNamespace(system_prompt='persona')
-    await plugin.inject_music_action_facts(event(),req)
-    assert 'bot_to_user' in req.system_prompt and '101' in req.system_prompt
-    other=SimpleNamespace(system_prompt='other persona')
-    await plugin.inject_music_action_facts(event('qq_bot:FriendMessage:88'),other)
+    existing = TextPart(text='existing context')
+    req = ProviderRequest(system_prompt='persona', extra_user_content_parts=[existing])
+    e = event()
+    await plugin.inject_music_action_facts(e, req)
+    await plugin.inject_music_action_facts(e, req)
+    assert req.system_prompt == 'persona'
+    assert req.extra_user_content_parts[0] is existing
+    guide, facts = req.extra_user_content_parts[1:]
+    assert module.MUSIC_REQUEST_GUIDE in guide.text
+    assert 'bot_to_user' in facts.text and '101' in facts.text
+    assert all(part.model_dump_for_context()['_no_save'] for part in (guide, facts))
+
+    other = ProviderRequest(system_prompt='other persona')
+    await plugin.inject_music_action_facts(event('qq_bot:FriendMessage:88'), other)
     assert other.system_prompt == 'other persona'
+    assert other.extra_user_content_parts == []
 
 class DeliveryEvent(SimpleNamespace):
     def get_extra(self,key,default=None):return self.extras.get(key,default)

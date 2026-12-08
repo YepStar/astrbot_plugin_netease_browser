@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools, register
+from astrbot.core.agent.message import TextPart
 from astrbot.core.message.message_event_result import MessageChain
 
 from .music.api import ApiError, NcmApi
@@ -40,7 +41,7 @@ from .music.together import TogetherFlow
 from .web import Panel
 
 
-@register("astrbot_plugin_netease_browser", "YepStar", "网易云适配器", "1.5.2")
+@register("astrbot_plugin_netease_browser", "YepStar", "网易云适配器", "1.5.3")
 class NeteaseBrowser(Star):
     TOOLS = {
         "ncm_search": "browse_enabled",
@@ -275,10 +276,14 @@ class NeteaseBrowser(Star):
             getattr(event, "message_str", ""),
             getattr(event.message_obj, "message_id", ""),
         )
-        req.system_prompt = (req.system_prompt or "") + "\n" + MUSIC_REQUEST_GUIDE
+        guide = "[网易云音乐工具说明]\n" + MUSIC_REQUEST_GUIDE
+        parts = req.extra_user_content_parts
+        if any(isinstance(part, TextPart) and part.text == guide for part in parts):
+            return
+        parts.append(TextPart(text=guide).mark_as_temp())
         facts = recent_share_context(self.store.data, self.settings["owner_uid"])
         if facts:
-            req.system_prompt = (req.system_prompt or "") + "\n" + facts
+            parts.append(TextPart(text=facts).mark_as_temp())
 
     async def notice(self, text):
         if not self.settings["qq_notice"] or not self.settings["owner_umo"]:

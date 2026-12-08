@@ -110,7 +110,7 @@ async def search_music_web(context, query):
     for provider in providers[:2]:
         try:
             response = await asyncio.wait_for(
-                provider.client.models.generate_content(
+                provider.client.aio.models.generate_content(
                     model=provider.get_model(),
                     contents=query,
                     config=config,

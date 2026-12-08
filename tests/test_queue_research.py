@@ -1,5 +1,10 @@
+import asyncio
+import sys
 from datetime import date
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
+from music import queue_research
 from music.queue_research import matching_evidence, requires_recent_evidence, track_evidence
 
 
@@ -27,3 +32,41 @@ def test_timeless_track_accepts_undated_source_but_requires_title_and_artist():
     row = {"title": "僕が死のうと思ったのは", "artist": "中島美嘉",
            "url": "https://example.org/discography", "reason": "日语原单曲"}
     assert track_evidence([row], row["url"], date(2026, 12, 5)) == [row]
+
+
+async def test_web_research_awaits_gemini_async_client_and_keeps_grounding(monkeypatch):
+    class GeminiProvider(SimpleNamespace):
+        def get_model(self):
+            return "gemini-test"
+
+    sdk_types = SimpleNamespace(GenerateContentConfig=SimpleNamespace, Tool=SimpleNamespace,
+                                GoogleSearch=object)
+    monkeypatch.setitem(sys.modules, "google.genai", SimpleNamespace(types=sdk_types))
+    monkeypatch.setitem(sys.modules, "google.genai.errors", SimpleNamespace(APIError=ValueError))
+    monkeypatch.setitem(sys.modules, "astrbot.core.provider.sources.gemini_source",
+                        SimpleNamespace(ProviderGoogleGenAI=GeminiProvider))
+    uri = "https://example.org/recording"
+    chunk = SimpleNamespace(web=SimpleNamespace(uri=uri))
+    candidate = SimpleNamespace(grounding_metadata=SimpleNamespace(grounding_chunks=[chunk]))
+    other_task_ran = asyncio.Event()
+
+    async def generate(**kwargs):
+        asyncio.get_running_loop().call_soon(other_task_ran.set)
+        await other_task_ran.wait()
+        return SimpleNamespace(text="发行信息", candidates=[candidate])
+
+    generate_async = AsyncMock(side_effect=generate)
+    generate_sync = Mock(side_effect=AssertionError("synchronous SDK used"))
+    client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_sync),
+                             aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_async)))
+    context = SimpleNamespace(get_all_providers=lambda: [GeminiProvider(client=client)])
+    public_search = AsyncMock()
+    monkeypatch.setattr(queue_research, "search_public_feed", public_search)
+
+    assert await queue_research.search_music_web(context, "歌名") == f"发行信息\n{uri}"
+    assert other_task_ran.is_set()
+    generate_async.assert_awaited_once()
+    assert generate_async.await_args.kwargs["contents"] == "歌名"
+    assert generate_async.await_args.kwargs["model"] == "gemini-test"
+    generate_sync.assert_not_called()
+    public_search.assert_not_awaited()

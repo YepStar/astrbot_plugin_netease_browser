@@ -133,8 +133,10 @@ async def test_plan_and_selection_both_receive_advice(setup):
 
 @pytest.mark.asyncio
 async def test_hook_collects_only_bound_users_music(plugin):
+    from astrbot.core.provider.entities import ProviderRequest
+
     e=event();e.message_str='多听民谣'
-    req=NS(system_prompt='')
+    req = ProviderRequest()
     await plugin.inject_music_action_facts(e,req)
     assert len(plugin.preferences.state()['pending'])==1
     e=event('qq_bot:FriendMessage:88');e.message_str='多听摇滚'
