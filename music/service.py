@@ -480,15 +480,22 @@ class MusicService:
         # A limit on standalone listening must not silently stop a long track
         # while both people are still listening in the same room.
         seconds = remaining if origin == "together" else min(remaining, self.cfg["max_listen_seconds"])
+        async def report(stage, song=None, **kwargs):
+            callback = getattr(type(self.companion), "report", None)
+            if callable(callback):
+                await self.companion.report(stage, aid, user_id, song, **kwargs)
+            elif song and stage != "ended":
+                self.companion.activity(stage, aid, user_id, song, **kwargs)
+            else:
+                self.companion.activity(stage, aid, user_id)
+
         result = None
         try:
-            self.companion.activity("started", aid, user_id, song, played_seconds=0)
+            await report("started", song, played_seconds=0)
 
             async def progress(value):
                 self.current["played_seconds"] = round(offset + value, 1)
-                self.companion.activity(
-                    "updated", aid, user_id, song, played_seconds=value
-                )
+                await report("updated", song, played_seconds=value)
 
             result = await self.player.play(url, seconds, progress, offset=offset)
             # Reaching the configured segment limit is not finishing the song.
@@ -526,7 +533,7 @@ class MusicService:
         finally:
             self.current = None
             try:
-                self.companion.activity("ended", aid, user_id)
+                await report("ended", song, complete=bool(result and result.get("complete")))
             except Exception:
                 pass
 

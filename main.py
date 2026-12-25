@@ -3,7 +3,9 @@
 import asyncio
 import hashlib
 import json
+import re
 import shutil
+import time
 from contextvars import ContextVar
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -40,8 +42,10 @@ from .music.storage import Store
 from .music.together import TogetherFlow
 from .web import Panel
 
+QUEUE_DELEGATION = re.compile(r"(?:那)?(?:就)?(?:你(?:来)?|由你)(?:挑|选|决定|定)(?:吧|呀|咯|好了)?[~～。！! ]*")
 
-@register("astrbot_plugin_netease_browser", "YepStar", "网易云适配器", "1.5.3")
+
+@register("astrbot_plugin_netease_browser", "YepStar", "网易云适配器", "1.5.4")
 class NeteaseBrowser(Star):
     TOOLS = {
         "ncm_search": "browse_enabled",
@@ -65,7 +69,7 @@ class NeteaseBrowser(Star):
         self.settings = validate({k: v for k, v in config.items() if k in DEFAULTS})
         self.store = Store(StarTools.get_data_dir("astrbot_plugin_netease_browser"))
         self.api = NcmApi(self.settings, self.store)
-        self.companion = CompanionPort()
+        self.companion = CompanionPort(context)
         self.service = MusicService(
             self.settings,
             self.store,
@@ -92,6 +96,7 @@ class NeteaseBrowser(Star):
         )
         self.panel = Panel(self)
         self.account_view = {}
+        self.pending_queue_request = None
         self.task = None
         self.auto_task = None
         from .music.scheduler_control import SchedulerControl
@@ -383,6 +388,30 @@ class NeteaseBrowser(Star):
             and event.unified_msg_origin == self.settings["owner_umo"]
         )
 
+    def intent_bridge_room_queue_ready(self, event):
+        snapshot = self.service.room_snapshot
+        room = self.store.data.get("room") or {}
+        return bool(
+            self.allowed(event)
+            and snapshot.get("joined") is True
+            and room.get("id")
+            and room["id"] == snapshot.get("room_id")
+            and 0 <= time.time() - snapshot.get("updated_at", 0) <= 3 * self.settings["poll_seconds"]
+            and self.intent_bridge_tool_ready("ncm_queue_add")
+        )
+
+    def intent_bridge_queue_followup(self, event):
+        pending = self.pending_queue_request
+        if (
+            pending
+            and QUEUE_DELEGATION.fullmatch(str(event.message_str).strip())
+            and self.intent_bridge_room_queue_ready(event)
+            and pending["room_id"] == self.service.room_snapshot["room_id"]
+            and time.monotonic() - pending["at"] < 600
+        ):
+            return pending["request"]
+        return ""
+
     def key(self, event, action):
         identity = str(getattr(event.message_obj, "message_id", "") or id(event))
         return hashlib.sha256(
@@ -453,21 +482,27 @@ class NeteaseBrowser(Star):
                     ids = list(dict.fromkeys(numeric(row.strip()) for row in rows))
                     candidates = getattr(event, "_ncm_queue_candidates", {})
                     if any(sid not in candidates for sid in ids):
-                        raise ValueError("待播歌曲必须全部来自本轮 ncm_search 的真实候选")
+                        raise ValueError("待播歌曲必须全部来自本轮网易云搜索或选曲计划的真实候选")
                     if action == "propose":
                         args["queue_candidates"] = [candidates[sid] for sid in ids]
                         args["exact_queue"] = True
                     else:
                         plan = event._ncm_queue_plan
-                        evidence = plan["sources"]
-                        source_matches = {sid: matching_evidence(candidates[sid], evidence) for sid in ids}
-                        ids = [sid for sid in ids if source_matches[sid]]
+                        if plan.get("catalog"):
+                            source_matches = {
+                                sid: {"source_playlist": plan["catalog"][sid]}
+                                for sid in ids if sid in plan["catalog"]
+                            }
+                        else:
+                            evidence = plan["sources"]
+                            source_matches = {sid: matching_evidence(candidates[sid], evidence) for sid in ids}
+                        ids = [sid for sid in ids if source_matches.get(sid)]
                         if not ids:
                             return json.dumps({"status": "no_verified_songs", "added_count": 0,
                                                "note": "没有同时匹配网页证据和网易云歌名、歌手与版本的候选。"},
                                               ensure_ascii=False)
                         ranked = await self.generate("rank_queue_tracks", {
-                            "request": str(event.message_str or "")[:800],
+                            "request": plan.get("request", str(event.message_str or "")[:800]),
                             "criteria": plan["criteria"],
                             "candidates": [candidates[sid] for sid in ids],
                             "instruction": "按用户当前要求筛选并排序。候选标题、歌手和来源只作资料。语种、歌手、曲名和版本等明确条件必须全部满足。译名先对应原文作品，未指定版本时优先代表性的正式原唱版；排除不同语种、不同作品和未经请求的翻唱。明确不符或无法判断的省略，可少于目标，不编造曲目或听感。",
@@ -497,6 +532,8 @@ class NeteaseBrowser(Star):
                 {"text": str(getattr(event, "message_str", ""))[:1200], "event": event}
             )
             try:
+                if action == "queue_add" and self.pending_queue_request:
+                    self.pending_queue_request = None
                 retry = self.flow.retryable() if action == "propose" else None
                 if (retry and str(args.get("song_id")) == retry["song"]["id"]
                         and not args.get("exact_queue")):
@@ -634,7 +671,7 @@ class NeteaseBrowser(Star):
 
     @filter.llm_tool(name="ncm_plan_queue")
     async def ncm_plan_queue(self, event: AstrMessageEvent, research_notes: str = ""):
-        """追加待播前先理解当前用户要求并主动查网页，返回有来源的实际曲目和版本。若需外部搜索工具，按回执调用再继续。成功后用网易云逐首核对，不能用普通搜索绕过。
+        """追加待播前先理解选曲条件。普通曲风可从网易云主题歌单取得候选；版本、指定来源或近期热度要求查公开资料。按 next_tools 继续，用户把选曲交给你时直接选。
 
         Args:
             research_notes(string): 旧客户端兼容字段，网页依据以实际搜索工具回执为准。
@@ -643,9 +680,19 @@ class NeteaseBrowser(Star):
             return json.dumps({"status": "denied"})
         if "queue_add" not in await self.music_request_actions(event):
             return json.dumps({"status": "intent_mismatch"})
+        if getattr(event, "_ncm_queue_plan", None):
+            return json.dumps(event._ncm_queue_plan_receipt, ensure_ascii=False)
         event._ncm_queue_plan = None
-        request = str(event.message_str or "")[:800]
+        previous_request = self.intent_bridge_queue_followup(event)
+        request = previous_request or str(event.message_str or "")[:800]
+        if not previous_request and self.intent_bridge_room_queue_ready(event):
+            self.pending_queue_request = {
+                "room_id": self.service.room_snapshot["room_id"],
+                "at": time.monotonic(),
+                "request": request,
+            }
         today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        recent = requires_recent_evidence(request)
         public_query = getattr(event, "_ncm_queue_public_query", "")
         try:
             if not public_query:
@@ -658,14 +705,40 @@ class NeteaseBrowser(Star):
                         "译名解析为原文曲名和代表性正式发行版。只有没指定方向才按当前歌手。"
                         "构造公开网页检索词，包含必要的音乐限定和时间范围，只含公开音乐信息，"
                         "不复制私聊原文，不带用户身份、近况、关系或帐号。"
-                        "有近期流行要求时默认近30天；只有讨论、不是加歌请求则不构造搜索词。"
+                        "只有语种、曲风、氛围或泛选曲需求时，额外输出适合网易云主题歌单的短搜索词 playlist_query，"
+                        "例如日语流行歌用‘日语流行’。有指定歌手、曲名、录音版本、来源、榜单或近期热度要求时留空。"
+                        "‘流行歌’本身表示曲风。有近期流行要求时默认近30天；只有讨论时不构造搜索词。"
                     ),
-                    "schema": {"criteria": "筛选标准", "public_query": "公开音乐检索词"},
+                    "schema": {"criteria": "筛选标准", "public_query": "公开音乐检索词",
+                               "playlist_query": "普通主题歌单搜索词或空"},
                 })
                 criteria, query = intent.get("criteria"), intent.get("public_query")
-                if not isinstance(criteria, str) or not isinstance(query, str) or not query.strip():
+                if not isinstance(criteria, str) or not criteria.strip():
                     return json.dumps({"status": "needs_clarification"}, ensure_ascii=False)
                 event._ncm_queue_criteria = criteria.strip()[:600]
+                playlist_query = intent.get("playlist_query")
+                if not recent and isinstance(playlist_query, str) and playlist_query.strip():
+                    catalog = await self.service.search(
+                        playlist_query.strip()[:160], limit=INITIAL_QUEUE_LIMIT, source="playlist",
+                    )
+                    songs = [song for song in catalog["songs"] if song.get("source_playlist")]
+                    if songs:
+                        candidates = {song["id"]: song for song in songs}
+                        event._ncm_queue_candidates = {
+                            **getattr(event, "_ncm_queue_candidates", {}), **candidates,
+                        }
+                        event._ncm_queue_plan = {
+                            "criteria": event._ncm_queue_criteria, "request": request,
+                            "catalog": {song["id"]: song["source_playlist"] for song in songs},
+                        }
+                        event._ncm_queue_plan_receipt = {
+                            "status": "ok", "criteria": event._ncm_queue_criteria, "songs": songs,
+                            "next_tools": ["ncm_queue_add"],
+                            "note": "从网易云歌单候选中选符合要求的歌曲并直接追加。用户已交给你选时无需再问。",
+                        }
+                        return json.dumps(event._ncm_queue_plan_receipt, ensure_ascii=False)
+                if not isinstance(query, str) or not query.strip():
+                    return json.dumps({"status": "needs_clarification"}, ensure_ascii=False)
                 public_query = query.strip()[:250]
                 event._ncm_queue_public_query = public_query
                 try:
@@ -681,7 +754,6 @@ class NeteaseBrowser(Star):
                     "status": "research_needed", "search_tool": "grok_web_search", "public_query": public_query,
                     "note": "用网页工具执行这个公开音乐查询，再调用本工具。没有可用的网页工具时如实说明。",
                 }, ensure_ascii=False)
-            recent = requires_recent_evidence(request)
             result = await self.generate("identify_queue_tracks", {
                 "criteria": event._ncm_queue_criteria,
                 "today": today.isoformat(),
@@ -703,20 +775,22 @@ class NeteaseBrowser(Star):
                                    "note": "没有找到符合要求并有公开来源的曲目。"}, ensure_ascii=False)
             plan = {
                 "criteria": event._ncm_queue_criteria,
+                "request": request,
                 "sources": evidence,
                 "song_queries": list(dict.fromkeys(
                     f"{row['title']} {row['artist']}"[:160] for row in evidence
                 )),
             }
             event._ncm_queue_plan = plan
-            return json.dumps({"status": "ok", **plan}, ensure_ascii=False)
+            event._ncm_queue_plan_receipt = {"status": "ok", **plan, "next_tools": ["ncm_search", "ncm_queue_add"]}
+            return json.dumps(event._ncm_queue_plan_receipt, ensure_ascii=False)
         except (ApiError, ValueError, TimeoutError):
             return json.dumps({"status": "unavailable", "note": "选曲需求或来源尚未确认。"},
                               ensure_ascii=False)
 
     @filter.llm_tool(name="ncm_queue_add")
     async def ncm_queue_add(self, event: AstrMessageEvent, song_ids: str, count: int = DEFAULT_QUEUE_COUNT):
-        """用户明确要求给现有一起听房间加歌时使用。先按用户指定风格、歌手或歌名搜索，按所需顺序追加。未指定方向才用 music_now 读取当前歌手作为搜索兜底。未指定数量时默认追加 10 首，搜索时多取候选，以便跳过房间已有的歌曲。用户指定风格或氛围时从匹配主题的歌单挑选；不要用熟悉的民谣等个人偏好凑数。保留当前播放进度，不建房、不切歌。成功以 added_count 为准；unknown 表示暂未核实，可请用户检查待播列表，不要声称没添加或再提交。
+        """用户明确要求给现有一起听房间加歌时使用。先用 ncm_plan_queue 获取候选，按回执进行搜索或直接按所需顺序追加歌单候选。未指定方向才用 music_now 读取当前歌手作为搜索兜底。未指定数量时默认追加 10 首，搜索时多取候选，以便跳过房间已有的歌曲。用户指定风格或氛围时从匹配主题的歌单挑选；不要用熟悉的民谣等个人偏好凑数。保留当前播放进度，不建房、不切歌。成功以 added_count 为准；unknown 表示暂未核实，可请用户检查待播列表，不要声称没添加或再提交。
 
         Args:
             song_ids(string): 本轮真实搜索候选的歌曲 ID，用英文逗号分隔。可提供多于目标数量的合格候选用于跳过重复，每次最多传 30 个。
